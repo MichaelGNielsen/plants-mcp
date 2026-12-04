@@ -1,0 +1,25 @@
+services:
+  plants-mcp:
+    build: .
+    image: plants-mcp:latest
+    container_name: plants-mcp-server
+    ports:
+      - "5003:5003"
+    volumes:
+      - ./src:/app/src
+      - ./plants:/app/plants
+      - ./docs:/app/docs
+      - ./INDEX.md:/app/INDEX.md
+    environment:
+      - PORT=5003
+      - TZ=Europe/Copenhagen
+      - YTA_URL=http://youtube-analyzer-mcp:8005
+    restart: unless-stopped
+    networks:
+      - default
+      - mcp-network
+
+networks:
+  mcp-network:
+    external: true
+    name: mcp-network
