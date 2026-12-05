@@ -3,3 +3,4 @@ __pycache__/
 *.pdf
 .env
 plants/*.pdf
+docs/_thumbs/

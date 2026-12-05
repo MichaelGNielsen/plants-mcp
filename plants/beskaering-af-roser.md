@@ -1,14 +1,19 @@
 ---
-titel: Beskæring af Roser i Foråret
+beskrivelse: Sådan beskærer du have- og buskroser i foråret for at fremme sund vækst,
+  luftig krone og rig blomstring.
 kategori: beskæring
-placering: have
-lys: Fuld sol (min. 6 timer dagligt)
-vanding: Dyb vanding ved tørke (undgå vand på bladene)
-sæson: Forår (april, når forsythia blomstrer)
-sværhedsgrad: let
-tags: [roser, beskæring, have, forår]
 kilde: Standardguide
-beskrivelse: Sådan beskærer du have- og buskroser i foråret for at fremme sund vækst, luftig krone og rig blomstring.
+lys: Fuld sol (min. 6 timer dagligt)
+placering: have
+sværhedsgrad: let
+sæson: Forår (april, når forsythia blomstrer)
+tags:
+- roser
+- beskæring
+- have
+- forår
+titel: Beskæring af Roser i Foråret
+vanding: Dyb vanding ved tørke (undgå vand på bladene)
 ---
 
 # Beskæring af Roser i Foråret
@@ -27,10 +32,10 @@ beskrivelse: Sådan beskærer du have- og buskroser i foråret for at fremme sun
 ## Fremgangsmåde
 
 1. **Fjern alt dødt og sygt ved:** Klip visne, sorte eller frostskadede grene helt ned til sundt, grønt/hvidt ved.
-2. **Skab luft i midten:** Fjern grene der krydser hinanden eller vokser ind mod midten af busken.
+2. **Skab luft i midten:** Fjern grene, der krydser hinanden eller vokser ind mod midten af busken.
 3. **Klip over et udadvendt øje:** Læg snittet ca. 0,5 cm over en knop, der peger væk fra midten, skråt nedad væk fra knoppen.
 4. **Højde:** Storblomstrede roser klippes ned til 3-5 øjne (ca. 15-20 cm); buskroser og engelske roser nøjes med at blive reduceret med ca. 1/3.
 
 ## Efterbehandling
 
-- Giv en håndfuld **kompost eller rosengødning** omkring roden efter beskæring, og vand godt igennem hvis foråret er tørt.
+- Giv en håndfuld **kompost eller rosengødning** omkring roden efter beskæring, og vand godt igennem, hvis foråret er tørt.

@@ -2,7 +2,7 @@
 
 > Automatisk genereret af `update-index.sh` — opdateres automatisk når nye plante-guides gemmes.
 
-_Sidst opdateret: 04. December 2026 kl. 07:26_
+_Sidst opdateret: 05. December 2026 kl. 10:23_
 
 ---
 
@@ -29,6 +29,7 @@ _Sidst opdateret: 04. December 2026 kl. 07:26_
 
 | Plante / Guide | Placering | Lys | Vanding | Sæson |
 |----------------|-----------|-----|---------|-------|
+| [Genopretning af Orkidéer med Pimpsten og Naturlig Gødning](plants/i-stopped-using-orchid-soil-what-happened-after-30-days-shocked-me.md) | stue | Indirekte lyst | Moderat — undgå vandstagnation | Hele året |
 | [Guide til blomstring af Julekaktus](plants/just-coffee-the-secret-to-making-your-christmas-cactus-bloom-like-crazy.md) | stue | Indirekte lys — kræver mørke perioder for at danne knopper | Moderat — lad jorden tørre ud mellem vandinger | Efterår/Vinter |
 | [Få din orkidé til at blomstre](plants/just-put-one-in-a-pot-your-flowerless-orchid-will-bloom-wildly-orchids-plants-shorts.md) | stue | Indirekte lyst | Moderat — lad mediet tørre let ud | Hele året |
 | [Monstera Deliciosa (Fingerfilodendron)](plants/monstera-deliciosa.md) | stue | Indirekte lyst (undgå direkte middagssol) | Moderat — lad øverste 3-5 cm jord tørre ud | Hele året (vækst forår/sommer) |

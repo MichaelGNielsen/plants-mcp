@@ -1,15 +1,18 @@
 import os
 import re
+import json
 import random
 import yaml
 import subprocess
 import urllib.parse
 import asyncio
+import threading
+import httpx
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from fastapi import FastAPI, Request, HTTPException, Response
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import markdown
@@ -40,6 +43,142 @@ YTA_URL = os.environ.get("YTA_URL", "http://youtube-analyzer-mcp:8005").rstrip("
 CALLBACK_HOST = os.environ.get("CALLBACK_HOST", "plants-mcp-server")
 PORT = int(os.environ.get("PORT", "5003"))
 CALLBACK_URL = os.environ.get("CALLBACK_URL", f"http://{CALLBACK_HOST}:{PORT}/api/plant")
+AI_GATEWAY_URL = os.environ.get("AI_GATEWAY_URL", "http://ai-gateway-mcp:4042").rstrip("/")
+
+PROOFREAD_QUESTIONS_FILE = DOCS_DIR / "proofread_questions.json"
+
+PROOFREAD_SYSTEM_PROMPT = """Du er en præcis dansk/engelsk korrekturlæser for plante- og haveguides.
+Din opgave er at rette stavefejl, tastefejl, grammatikfejl og oplagte tale-til-tekst/transskriptionsfejl (fx forkerte plantenavne, haveudtryk eller ord fra YouTube-undertekster).
+
+REGLER:
+1. Ret oplagte fejl direkte i "corrected_markdown".
+2. Hvis du er i TVIVL om hvad et forkert/uklart ord eller udtryk betyder ud fra sammenhængen, så LAD DET OPRINDELIGE ORD STÅ UÆNDRET i "corrected_markdown" og tilføj det til "questions"-listen, så brugeren selv kan vælge eller skrive det rigtige ord.
+3. Bevar ALLE Markdown-overskrifter (#, ##, ###), lister (-, 1.), links, billeder, blockquotes (> 📺 Kilde: ...) og faktuelle angivelser præcist.
+4. Omskriv IKKE guidens stil, struktur eller rækkefølge.
+5. Returnér UDELUKKENDE valid JSON i dette præcise format (ingen markdown-kodeblok omkring JSON):
+{
+  "corrected_markdown": "<den rettede markdown-tekst>",
+  "questions": [
+    {
+      "original": "<det uklare ord præcist som det står i teksten>",
+      "context": "<kort uddrag af sætningen omkring ordet>",
+      "suggestions": ["<forslag1>", "<forslag2>"],
+      "reason": "<kort forklaring på hvorfor du er i tvivl>"
+    }
+  ]
+}"""
+
+PROOFREAD_BATCH_STATE: Dict[str, Any] = {
+    "running": False,
+    "total": 0,
+    "done": 0,
+    "updated": 0,
+    "questions": 0,
+    "errors": 0,
+    "current": "",
+    "finished_at": None,
+}
+_PROOFREAD_LOCK = threading.Lock()
+
+
+def _load_all_proofread_questions() -> Dict[str, List[Dict[str, Any]]]:
+    if not PROOFREAD_QUESTIONS_FILE.exists():
+        return {}
+    try:
+        data = json.loads(PROOFREAD_QUESTIONS_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _get_proofread_questions(slug: str) -> List[Dict[str, Any]]:
+    return _load_all_proofread_questions().get(slug, [])
+
+
+def _save_proofread_questions(slug: str, questions: List[Dict[str, Any]]) -> None:
+    with _PROOFREAD_LOCK:
+        all_q = _load_all_proofread_questions()
+        if questions:
+            all_q[slug] = questions
+        else:
+            all_q.pop(slug, None)
+        PROOFREAD_QUESTIONS_FILE.write_text(
+            json.dumps(all_q, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+
+def _split_frontmatter_raw(raw_md: str) -> tuple[str, str]:
+    """Del rå Markdown i urørt frontmatter-præfiks (inkl. ---) og selve brødteksten."""
+    if raw_md.startswith("---"):
+        m = re.match(r"^(---\s*\n.*?\n---\s*\n+)", raw_md, flags=re.DOTALL)
+        if m:
+            return m.group(1), raw_md[m.end():]
+    return "", raw_md
+
+
+def proofread_markdown_with_ai(raw_md: str) -> tuple[str, bool, List[Dict[str, Any]], Optional[str]]:
+    """Kør AI-stavekontrol via AI-Gateway på brødteksten og returnér (ny_md, ændret, spørgsmål, fejl)."""
+    prefix, body = _split_frontmatter_raw(raw_md)
+    if not body.strip():
+        return raw_md, False, [], None
+
+    try:
+        with httpx.Client(timeout=120.0) as client:
+            resp = client.post(
+                f"{AI_GATEWAY_URL}/api/ask",
+                json={
+                    "prompt": f"Korrekturlæs denne planteguide, ret oplagte fejl, og spørg i 'questions' hvis du er i tvivl om et ord:\n\n{body}",
+                    "system_instruction": PROOFREAD_SYSTEM_PROMPT,
+                    "provider": "default",
+                    "model": "default",
+                    "force_json": True,
+                    "num_predict": 4096,
+                    "prefer_warm": True,
+                },
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            if data.get("status") != "success":
+                return raw_md, False, [], data.get("error") or "AI-Gateway fejl"
+            answer = (data.get("answer") or "").strip()
+    except Exception as e:
+        return raw_md, False, [], str(e)
+
+    cleaned = re.sub(r"^```(?:json|markdown|md)?\s*", "", answer, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+
+    questions: List[Dict[str, Any]] = []
+    corrected = ""
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict) and "corrected_markdown" in parsed:
+            corrected = str(parsed.get("corrected_markdown") or "").strip()
+            raw_qs = parsed.get("questions") or []
+            if isinstance(raw_qs, list):
+                for q in raw_qs:
+                    if not isinstance(q, dict):
+                        continue
+                    orig = str(q.get("original") or "").strip()
+                    if orig and orig in corrected:
+                        suggs = [str(s).strip() for s in (q.get("suggestions") or []) if str(s).strip()]
+                        questions.append({
+                            "original": orig,
+                            "context": str(q.get("context") or "").strip(),
+                            "suggestions": suggs[:4],
+                            "reason": str(q.get("reason") or "Uklar stavning/sammenhæng").strip(),
+                        })
+        else:
+            corrected = cleaned
+    except Exception:
+        corrected = cleaned
+
+    if not corrected or len(corrected) < max(20, int(len(body.strip()) * 0.5)):
+        return raw_md, False, [], "AI returnerede for kort eller tomt svar"
+
+    new_raw = f"{prefix}{corrected}\n"
+    changed = new_raw.strip() != raw_md.strip()
+    return new_raw, changed, questions, None
 
 
 def slugify(text: str) -> str:
@@ -94,6 +233,10 @@ def load_all_plants() -> List[Dict[str, Any]]:
             date_val = meta.get("dato") or meta.get("published_at") or meta.get("date") or ""
             clean_date = str(date_val)[:10] if date_val else ""
             source_val = meta.get("kilde") or meta.get("source") or ""
+            try:
+                rating_val = max(0, min(5, int(meta.get("rating") or 0)))
+            except Exception:
+                rating_val = 0
 
             rel_path = path.relative_to(BASE_DIR).as_posix()
             slug = path.stem
@@ -110,6 +253,7 @@ def load_all_plants() -> List[Dict[str, Any]]:
                 "tags": tags,
                 "source": source_val,
                 "date": clean_date,
+                "rating": rating_val,
                 "video_url": meta.get("video_url") or "",
                 "description": desc,
                 "path": rel_path,
@@ -119,7 +263,7 @@ def load_all_plants() -> List[Dict[str, Any]]:
         except Exception:
             continue
 
-    plants.sort(key=lambda p: p["title"].lower())
+    plants.sort(key=lambda p: (-p["rating"], p["title"].lower()))
     return plants
 
 
@@ -180,6 +324,26 @@ def link_callback(uri: str, rel: str) -> str:
     return uri
 
 
+def _get_cached_youtube_thumb(vid: Optional[str]) -> Optional[Path]:
+    """Hent og cache YouTube-thumbnail lokalt i docs/_thumbs/ (inde i /app) til PDF-udskrift."""
+    if not vid:
+        return None
+    cache_dir = DOCS_DIR / "_thumbs"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_path = cache_dir / f"yt_thumb_{vid}.jpg"
+    if cache_path.exists() and cache_path.stat().st_size > 0:
+        return cache_path
+    try:
+        with httpx.Client(timeout=5.0) as client:
+            resp = client.get(f"https://img.youtube.com/vi/{vid}/mqdefault.jpg")
+            if resp.status_code == 200 and resp.content:
+                cache_path.write_bytes(resp.content)
+                return cache_path
+    except Exception:
+        pass
+    return None
+
+
 def render_plant_pdf(target: Path) -> bytes:
     """Generér en A4 PDF ud fra en Markdown planteguide."""
     raw = target.read_text(encoding="utf-8")
@@ -197,12 +361,38 @@ def render_plant_pdf(target: Path) -> bytes:
     date_val = meta.get("dato") or meta.get("published_at") or meta.get("date") or ""
     clean_date = str(date_val)[:10] if date_val else ""
     beskrivelse = meta.get("beskrivelse") or meta.get("description") or ""
+    try:
+        rating_val = max(0, min(5, int(meta.get("rating") or 0)))
+    except Exception:
+        rating_val = 0
+    rating_html = (
+        f'<div class="meta-item"><span class="meta-label">Bedømmelse:</span> {"★" * rating_val}{"☆" * (5 - rating_val)} ({rating_val}/5)</div>'
+        if rating_val > 0 else ""
+    )
 
     clean_body = re.sub(r"!\[.*?\]\(data:image/svg\+xml.*?\)", "", body)
     clean_body = re.sub(r'<span class=".*?">.*?</span>', "", clean_body)
     clean_body = re.sub(rf"^#\s+{re.escape(title)}\s*\n+", "", clean_body, flags=re.IGNORECASE).strip()
 
     html_body = markdown.markdown(clean_body, extensions=["tables", "fenced_code", "nl2br"])
+
+    thumb_html = ""
+    first_img = re.search(r"<img\s+([^>]*?)>", html_body, flags=re.IGNORECASE)
+    if first_img:
+        m_src = re.search(r'src="([^"]+)"', first_img.group(0), flags=re.IGNORECASE)
+        if m_src:
+            thumb_html = f'<img src="{m_src.group(1)}" style="width:140px; max-height:115px; border-radius:4px; border:1px solid #cbd5e1;" />'
+            html_body = html_body[:first_img.start()] + html_body[first_img.end():]
+    elif video_url:
+        vid = extract_youtube_id(video_url)
+        thumb_path = _get_cached_youtube_thumb(vid)
+        if thumb_path:
+            thumb_html = f'<img src="{thumb_path}" style="width:140px; max-height:115px; border-radius:4px; border:1px solid #cbd5e1;" />'
+
+    stars_pdf_html = (
+        f'<div style="color:#d97706; font-size:9.5pt; font-weight:bold; margin-top:4px;">Bedømmelse: {rating_val}/5</div>'
+        if rating_val > 0 else ""
+    )
 
     desc_html = f'<div class="desc-box">{beskrivelse}</div>' if beskrivelse else ""
     if kilde and kilde != "–":
@@ -312,6 +502,21 @@ def render_plant_pdf(target: Path) -> bytes:
         background-color: #ecfdf5;
         font-weight: bold;
     }}
+    .header-table {{
+        width: 100%;
+        border-collapse: collapse;
+        margin: 0;
+    }}
+    .header-table td {{
+        border: none;
+        padding: 0;
+        vertical-align: top;
+    }}
+    .header-right-cell {{
+        width: 152px;
+        text-align: center;
+        padding-left: 12px !important;
+    }}
     a {{
         color: #047857;
         text-decoration: underline;
@@ -320,18 +525,26 @@ def render_plant_pdf(target: Path) -> bytes:
 </head>
 <body>
     <div class="header-box">
-        <div class="plant-title">{title}</div>
-        <div class="meta-box">
-            <div class="meta-item"><span class="meta-label">Kategori:</span> {kategori}</div>
-            <div class="meta-item"><span class="meta-label">Placering:</span> {placering}</div>
-            <div class="meta-item"><span class="meta-label">Lys:</span> {lys}</div>
-            <div class="meta-item"><span class="meta-label">Vanding:</span> {vanding}</div>
-            <div class="meta-item"><span class="meta-label">Sæson:</span> {saeson}</div>
-            <div class="meta-item"><span class="meta-label">Sværhedsgrad:</span> {svaerhed}</div>
-            {source_html}
-            {date_html}
-        </div>
-        {desc_html}
+        <table class="header-table">
+            <tr>
+                <td>
+                    <div class="plant-title">{title}</div>
+                    <div class="meta-box">
+                        <div>
+                            <div class="meta-item"><span class="meta-label">Kategori:</span> {kategori}</div>
+                            <div class="meta-item"><span class="meta-label">Placering:</span> {placering}</div>
+                            <div class="meta-item"><span class="meta-label">Lys:</span> {lys}</div>
+                            <div class="meta-item"><span class="meta-label">Vanding:</span> {vanding}</div>
+                            <div class="meta-item"><span class="meta-label">Sæson:</span> {saeson}</div>
+                            <div class="meta-item"><span class="meta-label">Sværhedsgrad:</span> {svaerhed}</div>
+                        </div>
+                        {(f'<div>{source_html}{date_html}</div>') if (source_html or date_html) else ''}
+                    </div>
+                    {desc_html}
+                </td>
+                {(f'<td class="header-right-cell">{thumb_html}{stars_pdf_html}</td>') if (thumb_html or stars_pdf_html) else ''}
+            </tr>
+        </table>
     </div>
     <div class="content">
         {html_body}
@@ -391,7 +604,20 @@ class SavePlantRequest(BaseModel):
     watering: Optional[str] = None
     season: Optional[str] = None
     published_at: Optional[str] = None
+
+
+class UpdateMarkdownRequest(BaseModel):
+    content: str
+
+
+class ResolveQuestionRequest(BaseModel):
+    original: str
+    replacement: Optional[str] = None
     date: Optional[str] = None
+
+
+class RatingRequest(BaseModel):
+    rating: int
 
 
 class YoutubeImportRequest(BaseModel):
@@ -457,13 +683,225 @@ def api_get_plant(slug: str):
 
     raw = target.read_text(encoding="utf-8")
     meta, body = parse_frontmatter(raw)
+    try:
+        rating_val = max(0, min(5, int(meta.get("rating") or 0)))
+    except Exception:
+        rating_val = 0
     return {
+        "slug": target.stem,
+        "meta": meta,
+        "rating": rating_val,
+        "content": body,
+        "raw": raw,
+        "questions": _get_proofread_questions(target.stem),
+        "path": target.relative_to(BASE_DIR).as_posix()
+    }
+
+
+@app.put("/api/plant/{slug}")
+def api_update_plant_markdown(slug: str, req: UpdateMarkdownRequest):
+    target = _find_plant_file(slug)
+    if not target:
+        raise HTTPException(status_code=404, detail="Planteguide ikke fundet")
+
+    if not req.content.strip():
+        raise HTTPException(status_code=400, detail="Indholdet må ikke være tomt")
+
+    content = req.content.rstrip() + "\n"
+    target.write_text(content, encoding="utf-8")
+    run_index_update()
+
+    meta, body = parse_frontmatter(content)
+    return {
+        "status": "ok",
+        "slug": target.stem,
+        "meta": meta,
+        "content": body,
+        "raw": content,
+        "path": target.relative_to(BASE_DIR).as_posix()
+    }
+
+
+@app.post("/api/plant/{slug}/rating")
+def api_set_plant_rating(slug: str, req: RatingRequest):
+    target = _find_plant_file(slug)
+    if not target or not target.exists():
+        raise HTTPException(status_code=404, detail="Planteguide ikke fundet")
+
+    rating_val = max(0, min(5, int(req.rating)))
+    raw = target.read_text(encoding="utf-8")
+    meta, body = parse_frontmatter(raw)
+    if rating_val > 0:
+        meta["rating"] = rating_val
+    else:
+        meta.pop("rating", None)
+
+    yaml_str = yaml.dump(meta, allow_unicode=True, default_flow_style=False)
+    new_raw = f"---\n{yaml_str}---\n\n{body.strip()}\n"
+    target.write_text(new_raw, encoding="utf-8")
+    run_index_update()
+
+    return {
+        "status": "ok",
+        "slug": target.stem,
+        "rating": rating_val,
+        "meta": meta,
+        "raw": new_raw,
+        "content": body,
+    }
+
+
+@app.delete("/api/plant/{slug}")
+def api_delete_plant(slug: str):
+    target = _find_plant_file(slug)
+    if not target or not target.exists():
+        raise HTTPException(status_code=404, detail="Planteguide ikke fundet")
+
+    stem = target.stem
+    target.unlink()
+    _save_proofread_questions(stem, [])
+    run_index_update()
+    return {"status": "ok", "deleted": stem}
+
+
+@app.post("/api/plant/{slug}/proofread")
+def api_proofread_plant(slug: str):
+    target = _find_plant_file(slug)
+    if not target:
+        raise HTTPException(status_code=404, detail="Planteguide ikke fundet")
+
+    raw = target.read_text(encoding="utf-8")
+    new_raw, changed, questions, err = proofread_markdown_with_ai(raw)
+    if err:
+        raise HTTPException(status_code=502, detail=f"AI-stavekontrol fejlede: {err}")
+
+    if changed:
+        target.write_text(new_raw, encoding="utf-8")
+        run_index_update()
+
+    _save_proofread_questions(target.stem, questions)
+    meta, body = parse_frontmatter(new_raw)
+    return {
+        "status": "ok",
+        "changed": changed,
+        "slug": target.stem,
+        "meta": meta,
+        "content": body,
+        "raw": new_raw,
+        "questions": questions,
+        "path": target.relative_to(BASE_DIR).as_posix(),
+    }
+
+
+@app.post("/api/plant/{slug}/proofread/resolve")
+def api_resolve_plant_question(slug: str, req: ResolveQuestionRequest):
+    target = _find_plant_file(slug)
+    if not target:
+        raise HTTPException(status_code=404, detail="Planteguide ikke fundet")
+
+    raw = target.read_text(encoding="utf-8")
+    replacement = (req.replacement or "").strip()
+    if replacement and req.original in raw:
+        prefix, body = _split_frontmatter_raw(raw)
+        if req.original in body:
+            body = body.replace(req.original, replacement, 1)
+            raw = f"{prefix}{body.rstrip()}\n"
+        else:
+            raw = raw.replace(req.original, replacement, 1)
+        target.write_text(raw, encoding="utf-8")
+        run_index_update()
+
+    remaining = [q for q in _get_proofread_questions(target.stem) if q.get("original") != req.original]
+    _save_proofread_questions(target.stem, remaining)
+
+    meta, body = parse_frontmatter(raw)
+    return {
+        "status": "ok",
         "slug": target.stem,
         "meta": meta,
         "content": body,
         "raw": raw,
-        "path": target.relative_to(BASE_DIR).as_posix()
+        "questions": remaining,
+        "path": target.relative_to(BASE_DIR).as_posix(),
     }
+
+
+def _run_batch_proofread_plants():
+    files = sorted(PLANTS_DIR.glob("**/*.md"))
+    with _PROOFREAD_LOCK:
+        PROOFREAD_BATCH_STATE.update({
+            "running": True,
+            "total": len(files),
+            "done": 0,
+            "updated": 0,
+            "questions": 0,
+            "errors": 0,
+            "current": "",
+            "finished_at": None,
+        })
+
+    any_changed = False
+    for idx, path in enumerate(files, start=1):
+        with _PROOFREAD_LOCK:
+            PROOFREAD_BATCH_STATE["current"] = path.stem
+        try:
+            raw = path.read_text(encoding="utf-8")
+            new_raw, changed, questions, err = proofread_markdown_with_ai(raw)
+            if err:
+                with _PROOFREAD_LOCK:
+                    PROOFREAD_BATCH_STATE["errors"] += 1
+            else:
+                if changed:
+                    path.write_text(new_raw, encoding="utf-8")
+                    any_changed = True
+                    with _PROOFREAD_LOCK:
+                        PROOFREAD_BATCH_STATE["updated"] += 1
+                _save_proofread_questions(path.stem, questions)
+                if questions:
+                    with _PROOFREAD_LOCK:
+                        PROOFREAD_BATCH_STATE["questions"] += len(questions)
+        except Exception:
+            with _PROOFREAD_LOCK:
+                PROOFREAD_BATCH_STATE["errors"] += 1
+        finally:
+            with _PROOFREAD_LOCK:
+                PROOFREAD_BATCH_STATE["done"] = idx
+
+    if any_changed:
+        run_index_update()
+
+    with _PROOFREAD_LOCK:
+        PROOFREAD_BATCH_STATE["running"] = False
+        PROOFREAD_BATCH_STATE["current"] = ""
+        PROOFREAD_BATCH_STATE["finished_at"] = datetime.now().isoformat()
+
+
+@app.post("/api/plants/proofread-all")
+def api_proofread_all_plants():
+    with _PROOFREAD_LOCK:
+        if PROOFREAD_BATCH_STATE["running"]:
+            return {"status": "already_running", **PROOFREAD_BATCH_STATE}
+    t = threading.Thread(target=_run_batch_proofread_plants, daemon=True)
+    t.start()
+    return {"status": "started"}
+
+
+@app.get("/api/plants/proofread-status")
+def api_proofread_plants_status():
+    with _PROOFREAD_LOCK:
+        return dict(PROOFREAD_BATCH_STATE)
+
+
+@app.get("/api/media/{filename:path}")
+def api_get_media(filename: str):
+    """Servér lokale plantebilleder sikkert fra plants/, docs/ eller rodmappen."""
+    clean_rel = filename.lstrip("/")
+    for base in [PLANTS_DIR, DOCS_DIR, BASE_DIR]:
+        base_resolved = base.resolve()
+        candidate = (base_resolved / clean_rel).resolve()
+        if candidate.is_relative_to(base_resolved) and candidate.is_file():
+            return FileResponse(candidate)
+    raise HTTPException(status_code=404, detail="Mediefil ikke fundet")
 
 
 @app.get("/api/plant/{slug}/pdf")
@@ -502,9 +940,31 @@ def api_print_plant_html(slug: str):
     video_url = meta.get("video_url") or ""
     clean_date = str(meta.get("dato") or meta.get("published_at") or meta.get("date") or "")[:10]
     beskrivelse = meta.get("beskrivelse") or meta.get("description") or ""
+    try:
+        rating_val = max(0, min(5, int(meta.get("rating") or 0)))
+    except Exception:
+        rating_val = 0
+    rating_part = f' &bull; <strong>Bedømmelse:</strong> {"⭐" * rating_val}' if rating_val > 0 else ""
 
     clean_body = re.sub(rf"^#\s+{re.escape(title)}\s*\n+", "", body, flags=re.IGNORECASE).strip()
     html_body = markdown.markdown(clean_body, extensions=["tables", "fenced_code", "nl2br"])
+    html_body = re.sub(
+        r'<img\s+([^>]*?)src="(?!https?://|data:|/api/media/)([^"]+)"',
+        r'<img \1src="/api/media/\2"',
+        html_body,
+    )
+    has_body_image = re.search(r"<img\s+([^>]*?)>", html_body, flags=re.IGNORECASE)
+    header_img_html = ""
+    if has_body_image:
+        m_src = re.search(r'src="([^"]+)"', has_body_image.group(0), flags=re.IGNORECASE)
+        if m_src:
+            header_img_html = f'<img src="{m_src.group(1)}" alt="{title}" class="header-thumb" />'
+            html_body = html_body[:has_body_image.start()] + html_body[has_body_image.end():]
+    elif video_url:
+        vid = extract_youtube_id(video_url)
+        if vid:
+            header_img_html = f'<img src="https://img.youtube.com/vi/{vid}/mqdefault.jpg" alt="{title}" class="header-thumb" />'
+    stars_print_html = f'<div class="header-stars">{"⭐" * rating_val}</div>' if rating_val > 0 else ""
 
     source_part = ""
     if kilde and kilde != "–":
@@ -519,10 +979,15 @@ def api_print_plant_html(slug: str):
 <title>{title} — Print</title>
 <style>
     body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #1e293b; max-width: 780px; margin: 2rem auto; padding: 0 1.5rem; line-height: 1.6; }}
-    h1 {{ color: #064e3b; border-bottom: 2px solid #bbf7d0; padding-bottom: 0.5rem; }}
+    h1 {{ color: #064e3b; margin: 0 0 0.4rem 0; }}
     h2 {{ color: #065f46; border-bottom: 1px solid #d1fae5; padding-bottom: 0.25rem; margin-top: 1.5rem; }}
-    .meta {{ background: #f0fdf4; border: 1px solid #bbf7d0; padding: 0.75rem 1rem; border-radius: 6px; font-size: 0.9rem; margin-bottom: 1rem; }}
-    .desc {{ font-style: italic; color: #475569; margin-bottom: 1.25rem; }}
+    .header {{ border-bottom: 2px solid #bbf7d0; padding-bottom: 1rem; margin-bottom: 1.25rem; display: flex; justify-content: space-between; align-items: flex-start; gap: 1.5rem; }}
+    .header-left {{ flex: 1; min-width: 0; }}
+    .header-right {{ flex-shrink: 0; display: flex; flex-direction: column; align-items: center; gap: 0.4rem; }}
+    .header-thumb {{ width: 165px; max-height: 130px; object-fit: cover; border-radius: 6px; border: 1px solid #bbf7d0; }}
+    .header-stars {{ font-size: 1.05rem; letter-spacing: 1px; }}
+    .meta {{ background: #f0fdf4; border: 1px solid #bbf7d0; padding: 0.65rem 1rem; border-radius: 6px; font-size: 0.9rem; display: flex; flex-direction: column; gap: 0.25rem; }}
+    .desc {{ font-style: italic; color: #475569; }}
     @media print {{ .no-print {{ display: none; }} body {{ margin: 0; }} }}
 </style>
 </head>
@@ -530,11 +995,17 @@ def api_print_plant_html(slug: str):
     <div class="no-print" style="margin-bottom: 1rem;">
         <button onclick="window.print()" style="padding: 8px 16px; background: #059669; color: white; border: none; border-radius: 6px; cursor: pointer;">🖨️ Udskriv</button>
     </div>
-    <h1>{title}</h1>
-    <div class="meta">
-        <strong>Kategori:</strong> {kategori} &bull; <strong>Placering:</strong> {placering} &bull; <strong>Lys:</strong> {lys} &bull; <strong>Vanding:</strong> {vanding} &bull; <strong>Sæson:</strong> {saeson}{source_part}
+    <div class="header">
+        <div class="header-left">
+            <h1>{title}</h1>
+            <div class="meta">
+                <div><strong>Kategori:</strong> {kategori} &bull; <strong>Placering:</strong> {placering} &bull; <strong>Lys:</strong> {lys} &bull; <strong>Vanding:</strong> {vanding} &bull; <strong>Sæson:</strong> {saeson}</div>
+                {f'<div>{source_part.lstrip(" &bull;")}</div>' if source_part else ''}
+                {f'<div class="desc">{beskrivelse}</div>' if beskrivelse else ''}
+            </div>
+        </div>
+        {f'<div class="header-right">{header_img_html}{stars_print_html}</div>' if (header_img_html or stars_print_html) else ''}
     </div>
-    {f'<div class="desc">{beskrivelse}</div>' if beskrivelse else ''}
     <div>{html_body}</div>
 </body>
 </html>"""
@@ -636,6 +1107,14 @@ def api_save_plant(req: SavePlantRequest):
         yaml_str = yaml.dump(meta, allow_unicode=True, default_flow_style=False)
         content = f"---\n{yaml_str}---\n\n{body}"
 
+    # Kør automatisk AI-stavekontrol på indkommende planteguide (med sikker fallback ved timeout/fejl)
+    incoming_questions: List[Dict[str, Any]] = []
+    try:
+        checked_content, _, incoming_questions, _ = proofread_markdown_with_ai(content)
+        content = checked_content.rstrip()
+    except Exception:
+        pass
+
     if existing_path and existing_path.exists():
         target_path = existing_path
         action = "updated"
@@ -646,6 +1125,7 @@ def api_save_plant(req: SavePlantRequest):
         action = "created"
         target_path.write_text(content + "\n", encoding="utf-8")
 
+    _save_proofread_questions(target_path.stem, incoming_questions)
     run_index_update()
 
     return {
@@ -1046,7 +1526,7 @@ async def mcp_endpoint(request: Request):
                 }
 
         if tool_name == "save_plant":
-            res = api_save_plant(SavePlantRequest(
+            res = await asyncio.to_thread(api_save_plant, SavePlantRequest(
                 title=args.get("title"),
                 content=args.get("content", ""),
                 category=args.get("category"),
@@ -1102,14 +1582,21 @@ def dashboard():
             meta_extra += f" &bull; 📺 {p['source']}"
         if p.get("date"):
             meta_extra += f" ({p['date']})"
+        rating = p.get("rating", 0)
+        stars_html = "".join([
+            f"<button class='star-btn {'active' if i <= rating else 'dim'}' title='Giv {i} stjerner' onclick='event.stopPropagation(); setPlantRating(\"{p['slug']}\", {i});'>⭐</button>"
+            for i in range(1, 6)
+        ])
+        source_attr = str(p.get("source") or "").replace("'", "").lower()
         cards_html += f"""
-        <div class='card' data-cat='{p["category"].lower()}' data-placement='{p["placement"].lower()}' data-title='{p["title"].lower()}' data-tags='{" ".join([str(t).lower() for t in p["tags"]])}' onclick='openPlant(\"{p["slug"]}\", \"read\")'>
+        <div class='card' data-slug='{p["slug"]}' data-cat='{p["category"].lower()}' data-placement='{p["placement"].lower()}' data-title='{p["title"].lower()}' data-source='{source_attr}' data-rating='{rating}' data-tags='{" ".join([str(t).lower() for t in p["tags"]])}' onclick='openPlant(\"{p["slug"]}\", \"read\")'>
             <div class='card-top'>
                 <div class='card-cat'>{p["category"]} &bull; {p["placement"]}</div>
                 <button class='card-quick-preview' title='Lyn-forhåndsvisning af PDF' onclick='event.stopPropagation(); openPlant(\"{p["slug"]}\", \"pdf\");'>👁️ PDF</button>
             </div>
             <div class='card-title'>{p["title"]}</div>
             <div class='card-meta'>☀️ {p["light"]} &bull; 💧 {p["watering"]} &bull; 📅 {p["season"]}{meta_extra}</div>
+            <div class='card-stars' id='stars-{p["slug"]}' onclick='event.stopPropagation()'>{stars_html}</div>
             <div class='card-desc'>{p["description"] or "Se plejeråd og fremgangsmåde..."}</div>
             <div class='card-tags'>{tags_str}</div>
         </div>
@@ -1313,11 +1800,214 @@ def dashboard():
             padding: 2rem;
             position: relative;
         }}
+        .modal-header {{
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 0.75rem;
+            flex-wrap: wrap;
+            margin-bottom: 1rem;
+            padding-bottom: 0.75rem;
+            border-bottom: 1px solid var(--border);
+        }}
+        .modal-tabs {{
+            display: flex;
+            gap: 0.5rem;
+            align-items: center;
+        }}
+        .modal-tab-btn {{
+            background: #1e3a2f;
+            color: var(--text-dim);
+            border: 1px solid var(--border);
+            padding: 0.45rem 0.9rem;
+            border-radius: 6px;
+            cursor: pointer;
+            font-size: 0.85rem;
+            font-weight: 600;
+            transition: all 0.15s;
+        }}
+        .modal-tab-btn:hover {{ color: #fff; border-color: var(--primary); }}
+        .modal-tab-btn.active {{
+            background: var(--primary);
+            color: #000;
+            border-color: var(--primary);
+            font-weight: bold;
+        }}
         .modal-actions {{
             display: flex;
             gap: 0.5rem;
             justify-content: flex-end;
+        }}
+        .edit-pane {{
+            display: none;
+            flex-direction: column;
+            gap: 0.85rem;
+        }}
+        .md-editor {{
+            width: 100%;
+            min-height: 55vh;
+            background: #071912;
+            color: #e2e8f0;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 1.15rem;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 0.9rem;
+            line-height: 1.55;
+            resize: vertical;
+            outline: none;
+        }}
+        .md-editor:focus {{ border-color: var(--primary); }}
+        .edit-footer {{
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 1rem;
+        }}
+        .edit-status {{ font-size: 0.85rem; color: var(--text-dim); }}
+        .btn-save {{
+            background: #1e3a2f;
+            color: #fff;
+            border: 1px solid var(--border);
+            padding: 0.65rem 1.35rem;
+            border-radius: 8px;
+            font-size: 0.85rem;
+            font-weight: 700;
+            letter-spacing: 0.05em;
+            text-transform: uppercase;
+            cursor: pointer;
+            transition: all 0.15s;
+        }}
+        .btn-save:hover {{ border-color: var(--primary); }}
+        .btn-save.dirty {{
+            background: #ea580c;
+            border-color: #fb923c;
+            color: #fff;
+            box-shadow: 0 4px 14px rgba(234, 88, 12, 0.35);
+        }}
+        .questions-box {{
+            display: none;
+            background: rgba(245, 158, 11, 0.1);
+            border: 1px solid rgba(245, 158, 11, 0.35);
+            border-radius: 8px;
+            padding: 0.85rem 1rem;
             margin-bottom: 1rem;
+        }}
+        .questions-title {{
+            color: #fbbf24;
+            font-weight: 700;
+            font-size: 0.9rem;
+            margin-bottom: 0.6rem;
+        }}
+        .question-item {{
+            background: #071912;
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            padding: 0.65rem 0.85rem;
+            margin-bottom: 0.5rem;
+            display: flex;
+            flex-direction: column;
+            gap: 0.45rem;
+        }}
+        .question-row {{
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.4rem;
+            align-items: center;
+        }}
+        .sugg-btn {{
+            background: #1e3a2f;
+            color: #a7f3d0;
+            border: 1px solid var(--primary);
+            padding: 0.25rem 0.6rem;
+            border-radius: 4px;
+            font-size: 0.8rem;
+            font-weight: 600;
+            cursor: pointer;
+        }}
+        .sugg-btn:hover {{ background: var(--primary); color: #000; }}
+        .q-input {{
+            background: #022c22;
+            color: #fff;
+            border: 1px solid var(--border);
+            border-radius: 4px;
+            padding: 0.25rem 0.55rem;
+            font-size: 0.8rem;
+            min-width: 140px;
+        }}
+        .card-stars {{
+            display: flex;
+            align-items: center;
+            gap: 2px;
+            margin-bottom: 0.5rem;
+        }}
+        .star-btn {{
+            background: none;
+            border: none;
+            padding: 0 1px;
+            font-size: 1rem;
+            line-height: 1;
+            cursor: pointer;
+            transition: transform 0.12s, opacity 0.12s, filter 0.12s;
+        }}
+        .star-btn:hover {{ transform: scale(1.2); }}
+        .star-btn.dim {{ opacity: 0.22; filter: grayscale(100%); }}
+        .star-btn.active {{ opacity: 1; filter: none; }}
+        .filter-sort-row {{
+            display: flex;
+            gap: 0.6rem;
+            flex-wrap: wrap;
+            align-items: center;
+        }}
+        .sort-select {{
+            background: var(--surface);
+            color: var(--text);
+            border: 1px solid var(--border);
+            border-radius: var(--radius);
+            padding: 0.7rem 0.9rem;
+            font-size: 0.95rem;
+            cursor: pointer;
+        }}
+        .plant-header-grid {{
+            display: flex;
+            justify-content: space-between;
+            align-items: flex-start;
+            gap: 1.5rem;
+            margin-bottom: 1.25rem;
+            padding-bottom: 1rem;
+            border-bottom: 1px solid var(--border);
+        }}
+        .plant-header-left {{ flex: 1; min-width: 0; }}
+        .plant-header-right {{
+            flex-shrink: 0;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 0.45rem;
+        }}
+        .plant-header-thumb {{
+            width: 165px;
+            max-height: 130px;
+            object-fit: cover;
+            border-radius: 8px;
+            border: 1px solid var(--border);
+        }}
+        .plant-meta-bar {{
+            background: #071912;
+            border: 1px solid var(--border);
+            padding: 0.7rem 1rem;
+            border-radius: 6px;
+            color: var(--text-dim);
+            font-size: 0.88rem;
+            margin-top: 0.6rem;
+            display: flex;
+            flex-direction: column;
+            gap: 0.3rem;
+        }}
+        .plant-meta-row {{
+            display: flex;
+            flex-wrap: wrap;
+            gap: 1rem;
         }}
         .btn {{
             background: #1e3a2f;
@@ -1347,11 +2037,20 @@ def dashboard():
     <div class="import-bar">
         <input id="yt-url" class="import-input" type="text" placeholder="Indsæt YouTube-link om planter eller havearbejde for at importere via YTA...">
         <button class="import-btn" onclick="importYoutube()">📺 Importer fra YouTube</button>
+        <button class="import-btn" id="btn-batch-proofread" onclick="startBatchProofread()" style="background:#1e3a2f; border:1px solid var(--border); color:#a7f3d0;">✨ AI Stavekontrol (alle)</button>
     </div>
     <div id="status-msg" class="status-msg"></div>
+    <div id="batch-proofread-status" class="status-msg" style="color:#a7f3d0;"></div>
 
     <div class="controls">
-        <input id="search" class="search-box" type="text" placeholder="Søg efter plante, problem, gødning, beskæring..." oninput="applyFilters()">
+        <div class="filter-sort-row">
+            <input id="search" class="search-box" style="flex: 1; min-width: 240px;" type="text" placeholder="Søg efter plante, problem, gødning, beskæring..." oninput="applyFilters()">
+            <select id="sort-select" class="sort-select" onchange="sortCards()">
+                <option value="rating" selected>⭐ Bedst bedømt (⭐ først, derefter titel)</option>
+                <option value="alpha">🔤 Plantenavn (A–Å)</option>
+                <option value="source">📺 Kilde (A–Å, derefter ⭐)</option>
+            </select>
+        </div>
         <div class="categories">
             <button class="place-btn active" onclick="filterPlace('alle', this)">🌍 Alle placeringer</button>
             <button class="place-btn" onclick="filterPlace('stue', this)">🏠 Stueplanter</button>
@@ -1370,12 +2069,28 @@ def dashboard():
 
     <div id="modal" class="modal" onclick="if(event.target===this) closeModal()">
         <div class="modal-content">
-            <div class="modal-actions">
-                <button class="btn" id="btn-print" onclick="openPrint()">🖨️ Print</button>
-                <button class="btn" id="btn-pdf" onclick="openPdf()">📄 PDF</button>
-                <button class="btn" onclick="closeModal()">✕ Luk</button>
+            <div class="modal-header">
+                <div class="modal-tabs">
+                    <button class="modal-tab-btn active" id="tab-btn-read" onclick="switchPlantView('read')">📖 Læsevisning</button>
+                    <button class="modal-tab-btn" id="tab-btn-edit" onclick="switchPlantView('edit')">✏️ Ret indhold</button>
+                </div>
+                <div class="modal-actions">
+                    <button class="btn" id="btn-proofread-one" onclick="proofreadCurrentPlant()">✨ AI Stavekontrol</button>
+                    <button class="btn" id="btn-print" onclick="openPrint()">🖨️ Print</button>
+                    <button class="btn" id="btn-pdf" onclick="openPdf()">📄 PDF</button>
+                    <button class="btn" id="btn-delete-plant" style="border-color:#ef4444; color:#f87171;" onclick="deleteCurrentPlant()">🗑️ Slet</button>
+                    <button class="btn" onclick="closeModal()">✕ Luk</button>
+                </div>
             </div>
+            <div id="proofread-questions-box" class="questions-box"></div>
             <div id="modal-body" class="modal-body"></div>
+            <div id="edit-view" class="edit-pane">
+                <textarea id="plant-editor" class="md-editor" spellcheck="false" oninput="markPlantDirty()"></textarea>
+                <div class="edit-footer">
+                    <span id="edit-status-msg" class="edit-status"></span>
+                    <button id="btn-save-plant" class="btn-save" onclick="saveCurrentPlant()">💾 Gem alle rettelser</button>
+                </div>
+            </div>
         </div>
     </div>
 
@@ -1383,6 +2098,8 @@ def dashboard():
         let activeCat = 'alle';
         let activePlace = 'alle';
         let currentSlug = '';
+        let currentPlantView = 'read';
+        let isPlantDirty = false;
 
         function filterCat(cat, btn) {{
             activeCat = cat.toLowerCase();
@@ -1396,6 +2113,93 @@ def dashboard():
             document.querySelectorAll('.place-btn').forEach(b => b.classList.remove('active'));
             if (btn) btn.classList.add('active');
             applyFilters();
+        }}
+
+        function sortCards() {{
+            const mode = document.getElementById('sort-select').value;
+            const grid = document.getElementById('grid');
+            const cards = Array.from(grid.querySelectorAll('.card'));
+            cards.sort((a, b) => {{
+                const ra = parseInt(a.dataset.rating || '0', 10);
+                const rb = parseInt(b.dataset.rating || '0', 10);
+                const ta = a.dataset.title || '';
+                const tb = b.dataset.title || '';
+                if (mode === 'rating') {{
+                    if (rb !== ra) return rb - ra;
+                    return ta.localeCompare(tb, 'da');
+                }}
+                if (mode === 'source') {{
+                    const sa = a.dataset.source || 'zzz';
+                    const sb = b.dataset.source || 'zzz';
+                    const cmp = sa.localeCompare(sb, 'da');
+                    if (cmp !== 0) return cmp;
+                    if (rb !== ra) return rb - ra;
+                    return ta.localeCompare(tb, 'da');
+                }}
+                return ta.localeCompare(tb, 'da');
+            }});
+            cards.forEach(c => grid.appendChild(c));
+        }}
+
+        function renderModalStars(slug, rating) {{
+            const box = document.getElementById('modal-rating-stars');
+            if (!box) return;
+            box.innerHTML = [1, 2, 3, 4, 5].map(i =>
+                `<button class="star-btn ${{i <= rating ? 'active' : 'dim'}}" title="Giv ${{i}} stjerner" onclick="setPlantRating('${{slug}}', ${{i}})">⭐</button>`
+            ).join('');
+        }}
+
+        async function setPlantRating(slug, clickedStar) {{
+            const card = document.querySelector(`.card[data-slug="${{slug}}"]`);
+            const currentRating = card ? parseInt(card.dataset.rating || '0', 10) : 0;
+            const newRating = (currentRating === clickedStar) ? 0 : clickedStar;
+
+            try {{
+                const res = await fetch('/api/plant/' + slug + '/rating', {{
+                    method: 'POST',
+                    headers: {{ 'Content-Type': 'application/json' }},
+                    body: JSON.stringify({{ rating: newRating }})
+                }});
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.detail || 'Kunne ikke gemme bedømmelse');
+
+                const saved = data.rating || 0;
+                if (card) {{
+                    card.dataset.rating = String(saved);
+                    const starsBox = document.getElementById('stars-' + slug);
+                    if (starsBox) {{
+                        starsBox.innerHTML = [1, 2, 3, 4, 5].map(i =>
+                            `<button class="star-btn ${{i <= saved ? 'active' : 'dim'}}" title="Giv ${{i}} stjerner" onclick="event.stopPropagation(); setPlantRating('${{slug}}', ${{i}})">⭐</button>`
+                        ).join('');
+                    }}
+                }}
+                if (currentSlug === slug) {{
+                    renderModalStars(slug, saved);
+                    if (data.raw) document.getElementById('plant-editor').value = data.raw;
+                }}
+                const sortMode = document.getElementById('sort-select').value;
+                if (sortMode === 'rating' || sortMode === 'source') sortCards();
+            }} catch (err) {{
+                console.error(err);
+            }}
+        }}
+
+        async function deleteCurrentPlant() {{
+            if (!currentSlug) return;
+            const slugToDelete = currentSlug;
+            const btn = document.getElementById('btn-delete-plant');
+            btn.disabled = true;
+            try {{
+                const res = await fetch('/api/plant/' + slugToDelete, {{ method: 'DELETE' }});
+                if (!res.ok) throw new Error('Kunne ikke slette planteguide');
+                const card = document.querySelector(`.card[data-slug="${{slugToDelete}}"]`);
+                if (card) card.remove();
+                closeModal();
+            }} catch (err) {{
+                document.getElementById('edit-status-msg').textContent = '⚠️ ' + err.message;
+            }} finally {{
+                btn.disabled = false;
+            }}
         }}
 
         function applyFilters() {{
@@ -1419,12 +2223,298 @@ def dashboard():
                 window.open('/api/plant/' + slug + '/pdf', '_blank');
                 return;
             }}
+            isPlantDirty = false;
+            updatePlantSaveBtn();
+            document.getElementById('edit-status-msg').textContent = '';
+
             const resp = await fetch('/api/plant/' + slug);
             if (!resp.ok) return;
             const data = await resp.json();
-            document.getElementById('modal-body').innerHTML = marked.parse(data.content || '');
+            renderPlantReadView(data);
+            document.getElementById('plant-editor').value = data.raw || '';
+            renderPlantQuestions(data.questions || []);
+            switchPlantView(mode === 'edit' ? 'edit' : 'read');
             document.getElementById('modal').style.display = 'block';
         }}
+
+        function renderPlantReadView(data) {{
+            const bodyEl = document.getElementById('modal-body');
+            const meta = data.meta || {{}};
+            const title = meta.titel || meta.title || data.slug || '';
+            let bodyText = (data.content || '').trim();
+            if (title) {{
+                const lines = bodyText.split('\\n');
+                if (lines.length && lines[0].replace(/^#\\s+/, '').trim().toLowerCase() === String(title).trim().toLowerCase()) {{
+                    lines.shift();
+                    bodyText = lines.join('\\n').trim();
+                }}
+            }}
+
+            const tempDiv = document.createElement('div');
+            tempDiv.innerHTML = marked.parse(bodyText);
+            tempDiv.querySelectorAll('img').forEach(img => {{
+                const src = img.getAttribute('src') || '';
+                if (src && !src.startsWith('http://') && !src.startsWith('https://') && !src.startsWith('data:') && !src.startsWith('/api/media/')) {{
+                    img.setAttribute('src', '/api/media/' + src.replace(/^[/]+/, ''));
+                }}
+            }});
+
+            let headerImgSrc = '';
+            const firstImg = tempDiv.querySelector('img');
+            if (firstImg) {{
+                headerImgSrc = firstImg.getAttribute('src') || '';
+                firstImg.remove();
+            }} else {{
+                const vidUrl = meta.video_url || '';
+                const mVid = vidUrl.match(/(?:v=|youtu[.]be[/]|shorts[/]|embed[/])([a-zA-Z0-9_-]{{11}})/);
+                if (mVid) headerImgSrc = `https://img.youtube.com/vi/${{mVid[1]}}/mqdefault.jpg`;
+            }}
+
+            const rating = parseInt(meta.rating || data.rating || 0, 10) || 0;
+            const modalStarsHtml = [1, 2, 3, 4, 5].map(i =>
+                `<button class="star-btn ${{i <= rating ? 'active' : 'dim'}}" title="Giv ${{i}} stjerner" onclick="setPlantRating('${{data.slug}}', ${{i}})">⭐</button>`
+            ).join('');
+            const hasLine2 = Boolean(meta.kilde || meta.dato || meta.published_at);
+
+            bodyEl.innerHTML = `
+                <div class="plant-header-grid">
+                    <div class="plant-header-left">
+                        <h2 style="font-size: 1.7rem; color: var(--primary-light); margin: 0;">${{escapeHtml(title)}}</h2>
+                        <div class="plant-meta-bar">
+                            <div class="plant-meta-row">
+                                <div>🏷️ <strong>Kategori:</strong> ${{escapeHtml(meta.kategori || '–')}}</div>
+                                <div>🌍 <strong>Placering:</strong> ${{escapeHtml(meta.placering || '–')}}</div>
+                                <div>☀️ <strong>Lys:</strong> ${{escapeHtml(meta.lys || '–')}}</div>
+                                <div>💧 <strong>Vanding:</strong> ${{escapeHtml(meta.vanding || '–')}}</div>
+                            </div>
+                            ${{hasLine2 ? `<div class="plant-meta-row">
+                                ${{meta.kilde ? `<div>📺 <strong>Kilde:</strong> ${{meta.video_url ? `<a href="${{meta.video_url}}" target="_blank" style="color:var(--primary-light);">${{escapeHtml(meta.kilde)}}</a>` : escapeHtml(meta.kilde)}}</div>` : ''}}
+                                ${{(meta.dato || meta.published_at) ? `<div>📅 <strong>Dato:</strong> ${{escapeHtml(String(meta.dato || meta.published_at).slice(0, 10))}}</div>` : ''}}
+                            </div>` : ''}}
+                            ${{meta.beskrivelse ? `<div style="color:#cbd5e1; font-style:italic;">${{escapeHtml(meta.beskrivelse)}}</div>` : ''}}
+                        </div>
+                    </div>
+                    <div class="plant-header-right">
+                        ${{headerImgSrc ? `<img src="${{headerImgSrc}}" alt="${{escapeHtml(title)}}" class="plant-header-thumb">` : ''}}
+                        <div id="modal-rating-stars" style="display:inline-flex; align-items:center; gap:2px;">${{modalStarsHtml}}</div>
+                    </div>
+                </div>
+                <div>${{tempDiv.innerHTML}}</div>
+            `;
+        }}
+
+        function switchPlantView(view) {{
+            currentPlantView = view;
+            const bodyEl = document.getElementById('modal-body');
+            const editEl = document.getElementById('edit-view');
+            const tabRead = document.getElementById('tab-btn-read');
+            const tabEdit = document.getElementById('tab-btn-edit');
+
+            if (view === 'edit') {{
+                bodyEl.style.display = 'none';
+                editEl.style.display = 'flex';
+                tabRead.classList.remove('active');
+                tabEdit.classList.add('active');
+            }} else {{
+                bodyEl.style.display = 'block';
+                editEl.style.display = 'none';
+                tabRead.classList.add('active');
+                tabEdit.classList.remove('active');
+            }}
+        }}
+
+        function markPlantDirty() {{
+            isPlantDirty = true;
+            updatePlantSaveBtn();
+            document.getElementById('edit-status-msg').textContent = 'Ugemte ændringer...';
+        }}
+
+        function updatePlantSaveBtn() {{
+            const btn = document.getElementById('btn-save-plant');
+            if (!btn) return;
+            if (isPlantDirty) {{
+                btn.classList.add('dirty');
+                btn.textContent = '💾 Gem ændringer *';
+            }} else {{
+                btn.classList.remove('dirty');
+                btn.textContent = '💾 Gem alle rettelser';
+            }}
+        }}
+
+        async function saveCurrentPlant() {{
+            if (!currentSlug) return;
+            const editor = document.getElementById('plant-editor');
+            const statusEl = document.getElementById('edit-status-msg');
+            const btn = document.getElementById('btn-save-plant');
+            const content = editor.value;
+
+            btn.disabled = true;
+            statusEl.style.color = 'var(--text-dim)';
+            statusEl.textContent = '⏳ Gemmer ændringer...';
+
+            try {{
+                const res = await fetch('/api/plant/' + currentSlug, {{
+                    method: 'PUT',
+                    headers: {{ 'Content-Type': 'application/json' }},
+                    body: JSON.stringify({{ content }})
+                }});
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.detail || 'Kunne ikke gemme');
+
+                renderPlantReadView(data);
+                editor.value = data.raw || content;
+                isPlantDirty = false;
+                updatePlantSaveBtn();
+                statusEl.style.color = '#4ade80';
+                statusEl.textContent = '✅ Gemt i ' + (data.path || currentSlug + '.md');
+            }} catch (err) {{
+                statusEl.style.color = '#f87171';
+                statusEl.textContent = '⚠️ Fejl: ' + err.message;
+            }} finally {{
+                btn.disabled = false;
+            }}
+        }}
+
+        async function proofreadCurrentPlant() {{
+            if (!currentSlug) return;
+            const btn = document.getElementById('btn-proofread-one');
+            const statusEl = document.getElementById('edit-status-msg');
+            btn.disabled = true;
+            const origText = btn.textContent;
+            btn.textContent = '⏳ Tjekker...';
+            statusEl.style.color = '#a7f3d0';
+            statusEl.textContent = '⏳ AI-stavekontrol kører...';
+
+            try {{
+                const res = await fetch('/api/plant/' + currentSlug + '/proofread', {{ method: 'POST' }});
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.detail || 'AI-stavekontrol fejlede');
+
+                renderPlantReadView(data);
+                document.getElementById('plant-editor').value = data.raw || '';
+                renderPlantQuestions(data.questions || []);
+                isPlantDirty = false;
+                updatePlantSaveBtn();
+                statusEl.style.color = '#4ade80';
+                const qCount = (data.questions || []).length;
+                statusEl.textContent = qCount > 0
+                    ? `⚠️ Rettelse gemt, men AI er i tvivl om ${{qCount}} ord (se gul boks øverst).`
+                    : (data.changed ? '✅ AI-stavekontrol udført og gemt!' : '✅ Ingen stavefejl fundet.');
+                btn.textContent = qCount > 0 ? `❓ ${{qCount}} spørgsmål` : (data.changed ? '✅ Rettet!' : '✅ Fejlfri');
+                setTimeout(() => {{ btn.textContent = origText; }}, 3000);
+            }} catch (err) {{
+                statusEl.style.color = '#f87171';
+                statusEl.textContent = '⚠️ ' + err.message;
+                btn.textContent = origText;
+            }} finally {{
+                btn.disabled = false;
+            }}
+        }}
+
+        function escapeHtml(text) {{
+            const div = document.createElement('div');
+            div.textContent = text;
+            return div.innerHTML;
+        }}
+
+        function escapeJs(str) {{
+            return String(str || '').replace(/\\\\/g, '\\\\\\\\').replace(/'/g, "\\\\'");
+        }}
+
+        function renderPlantQuestions(questions) {{
+            const box = document.getElementById('proofread-questions-box');
+            if (!questions || questions.length === 0) {{
+                box.style.display = 'none';
+                box.innerHTML = '';
+                return;
+            }}
+            box.style.display = 'block';
+            box.innerHTML = '<div class="questions-title">❓ AI er i tvivl om følgende ord – vælg et forslag eller skriv selv:</div>';
+            questions.forEach((q, idx) => {{
+                const item = document.createElement('div');
+                item.className = 'question-item';
+                const sugHtml = (q.suggestions || []).map(s =>
+                    `<button class="sugg-btn" onclick="resolvePlantQuestion('${{escapeJs(q.original)}}', '${{escapeJs(s)}}')">${{escapeHtml(s)}}</button>`
+                ).join('');
+                item.innerHTML = `
+                    <div style="font-size:0.85rem; color:#e2e8f0;">
+                        <strong style="color:#fbbf24;">"${{escapeHtml(q.original)}}"</strong>
+                        ${{q.context ? `<span style="color:#94a3b8;"> — "...${{escapeHtml(q.context)}}..."</span>` : ''}}
+                        ${{q.reason ? `<span style="color:#64748b; font-size:0.78rem;"> (${{escapeHtml(q.reason)}})</span>` : ''}}
+                    </div>
+                    <div class="question-row">
+                        ${{sugHtml}}
+                        <input type="text" class="q-input" id="pqInput_${{idx}}" placeholder="Eller skriv ord..." value="${{escapeHtml((q.suggestions && q.suggestions[0]) || '')}}">
+                        <button class="sugg-btn" style="border-color:#22c55e; color:#4ade80;" onclick="resolvePlantQuestion('${{escapeJs(q.original)}}', document.getElementById('pqInput_${{idx}}').value)">✅ Anvend</button>
+                        <button class="sugg-btn" style="border-color:#475569; color:#94a3b8;" onclick="resolvePlantQuestion('${{escapeJs(q.original)}}', '')">✕ Ignorer</button>
+                    </div>
+                `;
+                box.appendChild(item);
+            }});
+        }}
+
+        async function resolvePlantQuestion(original, replacement) {{
+            if (!currentSlug) return;
+            try {{
+                const res = await fetch('/api/plant/' + currentSlug + '/proofread/resolve', {{
+                    method: 'POST',
+                    headers: {{ 'Content-Type': 'application/json' }},
+                    body: JSON.stringify({{ original, replacement }})
+                }});
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.detail || 'Kunne ikke anvende rettelse');
+                renderPlantReadView(data);
+                document.getElementById('plant-editor').value = data.raw || '';
+                renderPlantQuestions(data.questions || []);
+            }} catch (err) {{
+                document.getElementById('edit-status-msg').textContent = '⚠️ ' + err.message;
+            }}
+        }}
+
+        let batchPollTimer = null;
+        async function startBatchProofread() {{
+            const btn = document.getElementById('btn-batch-proofread');
+            const statusEl = document.getElementById('batch-proofread-status');
+            btn.disabled = true;
+            statusEl.textContent = '⏳ Starter batch AI-stavekontrol...';
+
+            try {{
+                const res = await fetch('/api/plants/proofread-all', {{ method: 'POST' }});
+                if (!res.ok) throw new Error('Kunne ikke starte batch-tjek');
+                pollBatchProofread();
+            }} catch (err) {{
+                statusEl.textContent = '⚠️ ' + err.message;
+                btn.disabled = false;
+            }}
+        }}
+
+        async function pollBatchProofread() {{
+            if (batchPollTimer) clearTimeout(batchPollTimer);
+            const btn = document.getElementById('btn-batch-proofread');
+            const statusEl = document.getElementById('batch-proofread-status');
+            try {{
+                const res = await fetch('/api/plants/proofread-status');
+                const st = await res.json();
+                if (st.running) {{
+                    statusEl.textContent = `⏳ AI-stavekontrol: ${{st.done}}/${{st.total}} tjekket (${{st.updated}} rettet, ${{st.questions || 0}} spørgsmål, ${{st.errors}} fejl) — ${{st.current}}`;
+                    batchPollTimer = setTimeout(pollBatchProofread, 2000);
+                }} else if (st.total > 0) {{
+                    statusEl.textContent = `✅ Batch-stavekontrol færdig: ${{st.done}}/${{st.total}} tjekket, ${{st.updated}} rettet, ${{st.questions || 0}} spørgsmål til afklaring, ${{st.errors}} fejl.`;
+                    btn.disabled = false;
+                }} else {{
+                    btn.disabled = false;
+                }}
+            }} catch (err) {{
+                btn.disabled = false;
+            }}
+        }}
+
+        document.addEventListener('keydown', (e) => {{
+            if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && currentPlantView === 'edit' && document.getElementById('modal').style.display === 'block') {{
+                e.preventDefault();
+                saveCurrentPlant();
+            }}
+        }});
 
         function openPrint() {{
             if (currentSlug) window.open('/plant/' + currentSlug + '/print', '_blank');
