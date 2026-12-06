@@ -1589,7 +1589,7 @@ def dashboard():
         ])
         source_attr = str(p.get("source") or "").replace("'", "").lower()
         cards_html += f"""
-        <div class='card' data-slug='{p["slug"]}' data-cat='{p["category"].lower()}' data-placement='{p["placement"].lower()}' data-title='{p["title"].lower()}' data-source='{source_attr}' data-rating='{rating}' data-tags='{" ".join([str(t).lower() for t in p["tags"]])}' onclick='openPlant(\"{p["slug"]}\", \"read\")'>
+        <div class='card' data-slug='{p["slug"]}' data-cat='{p["category"].lower()}' data-placement='{p["placement"].lower()}' data-title='{p["title"].lower()}' data-source='{source_attr}' data-rating='{rating}' data-added='{p["updated_at"]}' data-youtube-date='{p["date"]}' data-tags='{" ".join([str(t).lower() for t in p["tags"]])}' onclick='openPlant(\"{p["slug"]}\", \"read\")'>
             <div class='card-top'>
                 <div class='card-cat'>{p["category"]} &bull; {p["placement"]}</div>
                 <button class='card-quick-preview' title='Lyn-forhåndsvisning af PDF' onclick='event.stopPropagation(); openPlant(\"{p["slug"]}\", \"pdf\");'>👁️ PDF</button>
@@ -2047,6 +2047,8 @@ def dashboard():
             <input id="search" class="search-box" style="flex: 1; min-width: 240px;" type="text" placeholder="Søg efter plante, problem, gødning, beskæring..." oninput="applyFilters()">
             <select id="sort-select" class="sort-select" onchange="sortCards()">
                 <option value="rating" selected>⭐ Bedst bedømt (⭐ først, derefter titel)</option>
+                <option value="newest_added">🆕 Nyeste lagt ind</option>
+                <option value="youtube_date">📅 Udgivet på YouTube (nyeste først)</option>
                 <option value="alpha">🔤 Plantenavn (A–Å)</option>
                 <option value="source">📺 Kilde (A–Å, derefter ⭐)</option>
             </select>
@@ -2126,6 +2128,20 @@ def dashboard():
                 const tb = b.dataset.title || '';
                 if (mode === 'rating') {{
                     if (rb !== ra) return rb - ra;
+                    return ta.localeCompare(tb, 'da');
+                }}
+                if (mode === 'newest_added') {{
+                    const aa = a.dataset.added || '';
+                    const ab = b.dataset.added || '';
+                    if (ab !== aa) return ab.localeCompare(aa);
+                    return ta.localeCompare(tb, 'da');
+                }}
+                if (mode === 'youtube_date') {{
+                    const ya = a.dataset.youtubeDate || '';
+                    const yb = b.dataset.youtubeDate || '';
+                    if (ya && !yb) return -1;
+                    if (!ya && yb) return 1;
+                    if (yb !== ya) return yb.localeCompare(ya);
                     return ta.localeCompare(tb, 'da');
                 }}
                 if (mode === 'source') {{
