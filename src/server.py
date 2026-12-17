@@ -588,9 +588,19 @@ async def heartbeat_to_yta():
         await asyncio.sleep(90)
 
 
+async def auto_sync_from_yta():
+    """Henter automatisk manglende PLANTS-videoer fra YTA ved opstart."""
+    await asyncio.sleep(15)
+    try:
+        await api_fill_from_youtube()
+    except Exception:
+        pass
+
+
 @app.on_event("startup")
 async def startup_event():
     asyncio.create_task(heartbeat_to_yta())
+    asyncio.create_task(auto_sync_from_yta())
 
 
 class SavePlantRequest(BaseModel):
@@ -751,6 +761,27 @@ def api_set_plant_rating(slug: str, req: RatingRequest):
     }
 
 
+def _record_deleted_video(slug: str, title: str, video_url: str, vid: Optional[str]) -> None:
+    deleted_file = DOCS_DIR / "deleted_videos.json"
+    try:
+        items = json.loads(deleted_file.read_text(encoding="utf-8")) if deleted_file.exists() else []
+        if not isinstance(items, list):
+            items = []
+    except Exception:
+        items = []
+    items.append({
+        "slug": slug,
+        "titel": title,
+        "video_id": vid or "",
+        "video_url": video_url or "",
+        "deleted_at": datetime.now().isoformat(),
+    })
+    try:
+        deleted_file.write_text(json.dumps(items, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
 @app.delete("/api/plant/{slug}")
 def api_delete_plant(slug: str):
     target = _find_plant_file(slug)
@@ -758,10 +789,34 @@ def api_delete_plant(slug: str):
         raise HTTPException(status_code=404, detail="Planteguide ikke fundet")
 
     stem = target.stem
+    title = stem
+    video_url = ""
+    vid = None
+    try:
+        meta, _ = parse_frontmatter(target.read_text(encoding="utf-8", errors="ignore"))
+        title = str(meta.get("titel") or meta.get("title") or stem)
+        video_url = str(meta.get("video_url") or "")
+        m = re.search(r"(?:v=|youtu\.be/)([A-Za-z0-9_-]{11})", video_url)
+        if m:
+            vid = m.group(1)
+    except Exception:
+        pass
+
     target.unlink()
     _save_proofread_questions(stem, [])
     run_index_update()
-    return {"status": "ok", "deleted": stem}
+    _record_deleted_video(stem, title, video_url, vid)
+
+    yta_deleted = False
+    if vid:
+        try:
+            with httpx.Client(timeout=5.0) as client:
+                r = client.delete(f"{YTA_URL}/api/video/{vid}")
+                yta_deleted = (r.status_code == 200)
+        except Exception:
+            pass
+
+    return {"status": "ok", "deleted": stem, "yta_deleted": yta_deleted}
 
 
 @app.post("/api/plant/{slug}/proofread")
@@ -1136,6 +1191,31 @@ def api_save_plant(req: SavePlantRequest):
         "path": target_path.relative_to(BASE_DIR).as_posix(),
         "title": raw_title
     }
+
+
+@app.post("/api/youtube/fill")
+async def api_fill_from_youtube():
+    """Henter manglende PLANTS-videoer fra YTA (både aktiv DB og arkiv)."""
+    known_ids = set()
+    for p in PLANTS_DIR.rglob("*.md"):
+        try:
+            meta, _ = parse_frontmatter(p.read_text(encoding="utf-8", errors="ignore"))
+            vurl = str(meta.get("video_url") or "")
+            m = re.search(r"(?:v=|youtu\.be/)([A-Za-z0-9_-]{11})", vurl)
+            if m:
+                known_ids.add(m.group(1))
+        except Exception:
+            continue
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.post(
+                f"{YTA_URL}/api/consumers/backfill",
+                json={"category": "PLANTS", "known_ids": sorted(known_ids)},
+            )
+            resp.raise_for_status()
+            return resp.json()
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Kunne ikke kontakte YTA: {e}")
 
 
 @app.post("/api/youtube/import")

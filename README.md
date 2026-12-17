@@ -5,6 +5,7 @@ Selvstændig MCP-server og web-dashboard til plejeråd, guides og video-opsummer
 ## Dokumentation
 
 - [API & MCP Endpoints](docs/API_ENDPOINTS.md)
+- [YTA Integration & Flowdiagram](docs/YTA_FLOW.md)
 - [Agent-kontrakt (AGENTS.md)](docs/AGENTS.md)
 - [Opgaveliste (TODO.md)](docs/TODO.md)
 - [Arbejdslog (JOURNAL.md)](docs/JOURNAL.md)

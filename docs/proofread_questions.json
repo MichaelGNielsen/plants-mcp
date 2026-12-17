@@ -1,0 +1,57 @@
+{
+  "orchid-care-made-easy-orchid-how-to-water-light-blooms-soil-pot-repotting-houseplant-care-101": [
+    {
+      "original": "insektcikd",
+      "context": "anbefales insektcikd sæbe eller systemiske granulater",
+      "suggestions": [
+        "insektsæbe",
+        "insektbekæmpende"
+      ],
+      "reason": "Sandsynligvis en tastefejl for 'insektsæbe' eller lignende."
+    }
+  ],
+  "i-planted-roses-wrong-for-years-heres-what-actually-works": [
+    {
+      "original": "Kon-metoden",
+      "context": "Plantning (Kon-metoden): Lav en lille kegle af jord",
+      "suggestions": [
+        "Kone-metoden",
+        "Konus-metoden"
+      ],
+      "reason": "Det er uklart, om 'Kon' er en specifik betegnelse, en forkortelse for 'konus' (kegle), eller en transskriptionsfejl."
+    }
+  ],
+  "elon-musks-power-plant-on-wheels": [
+    {
+      "original": "lufttilladelser",
+      "context": "bemærk lovgivning om lufttilladelser",
+      "suggestions": [
+        "udledningstilladelser",
+        "miljøtilladelser"
+      ],
+      "reason": "Det er uklart, om der refereres til tilladelser for luftbårne emissioner (udledning) eller noget andet, da 'lufttilladelser' ikke er et standardudtryk i denne kontekst."
+    }
+  ],
+  "sadece-bunu-dene-orkide-aniden-birçok-koek-ve-yaprak-çıkarır": [
+    {
+      "original": "2026-03-19",
+      "context": "Udgivet: 2026-03-19",
+      "suggestions": [
+        "2024-03-19",
+        "2023-03-19"
+      ],
+      "reason": "Datoen ligger i fremtiden."
+    }
+  ],
+  "secret-to-easily-propagating-orchids-right-on-the-branch-and-blooming-all-year-round": [
+    {
+      "original": "saltfri tandpasta",
+      "context": "beskyt snitfladerne med kanelvand eller saltfri tandpasta",
+      "suggestions": [
+        "fluoridfri tandpasta",
+        "en anden type salve"
+      ],
+      "reason": "Det er usædvanligt at bruge tandpasta til planter, og 'saltfri' er en specifik betegnelse, der kan være en fejltransskription af 'fluoridfri' eller en meget specifik metode fra kilden."
+    }
+  ]
+}
